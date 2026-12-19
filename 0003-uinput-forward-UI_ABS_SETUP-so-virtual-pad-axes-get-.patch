@@ -1,0 +1,82 @@
+From 6fbf7a5414640b05c653078cd111f30a85fb7566 Mon Sep 17 00:00:00 2001
+From: Josh Gustafson <j@gustafson.me>
+Date: Wed, 8 Jul 2026 15:59:11 -0600
+Subject: [PATCH] uinput: forward UI_ABS_SETUP so virtual-pad axes get their
+ ranges
+
+UI_ABS_SETUP is a variable-length ioctl (its size bits encode
+sizeof(uinput_abs_setup)), so it must be size-normalized before matching
+and its payload mapped from the caller and forwarded to the real
+/dev/uinput. The dispatcher did neither: the UI_ABS_SETUP_WITHOUT_SIZE
+constant and the normalization arm were commented out, leaving the
+buffer-map arm unreachable, and the handler acked success without ever
+calling ui_abs_setup on the real fd.
+
+Every EV_ABS axis therefore reached the kernel with min=max=0. Sticks
+survived (their raw +/-32767 values pass through a rangeless axis
+uncorrected), but analog triggers -- sent by inputtino as raw 0..255 --
+collapsed to a fixed ~half reading, since SDL had no 0..255 range to
+scale against.
+
+Normalize UI_ABS_SETUP like UI_GET_SYSNAME, map its uinput_abs_setup
+payload via fuse_reply_ioctl_retry, and forward it with ui_abs_setup.
+
+Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>
+---
+ uinput-ioctls/src/lib.rs                  |  2 +-
+ vuinputd/src/cuse_device/vuinput_ioctl.rs | 10 +++++-----
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/uinput-ioctls/src/lib.rs b/uinput-ioctls/src/lib.rs
+index 4ef6512..2ce0533 100644
+--- a/uinput-ioctls/src/lib.rs
++++ b/uinput-ioctls/src/lib.rs
+@@ -15,7 +15,7 @@ pub const UI_DEV_DESTROY: u64 = request_code_none!(b'U', 2);
+ pub const UI_DEV_SETUP: u64 = request_code_write!(b'U', 3, ::std::mem::size_of::<uinput_setup>());
+ pub const UI_ABS_SETUP: u64 =
+     request_code_write!(b'U', 4, ::std::mem::size_of::<uinput_abs_setup>());
+-//pub const UI_ABS_SETUP_WITHOUT_SIZE: u64 = request_code_write!(b'U', 4, 0);
++pub const UI_ABS_SETUP_WITHOUT_SIZE: u64 = request_code_write!(b'U', 4, 0);
+ 
+ pub const UI_GET_SYSNAME_WITHOUT_SIZE: u64 = request_code_read!(b'U', 44, 0);
+ //#define UI_GET_SYSNAME(len)	_IOC(_IOC_READ, UINPUT_IOCTL_BASE, 44, len)
+diff --git a/vuinputd/src/cuse_device/vuinput_ioctl.rs b/vuinputd/src/cuse_device/vuinput_ioctl.rs
+index 7b569cb..60dd008 100644
+--- a/vuinputd/src/cuse_device/vuinput_ioctl.rs
++++ b/vuinputd/src/cuse_device/vuinput_ioctl.rs
+@@ -43,7 +43,7 @@ pub unsafe extern "C" fn vuinput_ioctl(
+     let cmd_without_size = cmd_u64 & !(nix::sys::ioctl::SIZEMASK << nix::sys::ioctl::SIZESHIFT);
+     let cmd_normalized = match cmd_without_size {
+         UI_GET_SYSNAME_WITHOUT_SIZE => UI_GET_SYSNAME_WITHOUT_SIZE,
+-        //UI_ABS_SETUP => UI_ABS_SETUP_WITHOUT_SIZE,
++        UI_ABS_SETUP_WITHOUT_SIZE => UI_ABS_SETUP_WITHOUT_SIZE,
+         _ => cmd_u64,
+     };
+     let vufh = VuFileHandle::from_fuse_file_info(_fi.as_ref().unwrap());
+@@ -53,8 +53,7 @@ pub unsafe extern "C" fn vuinput_ioctl(
+ 
+     // ensure for all ioctls that need mapped data, that we have the data correctly mapped
+     match (_in_bufsz, _out_bufsz, cmd_normalized) {
+-        (0, _, UI_ABS_SETUP) => {
+-            //todo: i guess this needs to be reworked as this is variable size. i guess it is not reachable at all
++        (0, _, UI_ABS_SETUP_WITHOUT_SIZE) => {
+             debug!("fh {}: submitting _in_bufsz for UI_ABS_SETUP", fh);
+             let iov = iovec {
+                 iov_base: _arg,
+@@ -270,10 +269,11 @@ pub unsafe extern "C" fn vuinput_ioctl(
+             ui_dev_setup(fd, setup_ptr).unwrap();
+             fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
+         }
+-        UI_ABS_SETUP => {
+-            //todo: i guess this needs to be reworked as this is variable size. i guess it is not reachable at all
++        UI_ABS_SETUP_WITHOUT_SIZE => {
+             debug!("fh {}: ioctl UI_ABS_SETUP", fh);
+             assert!(_in_bufsz != 0, "should have _in_bufsz");
++            let abs_setup_ptr = _in_buf as *mut uinput_abs_setup;
++            ui_abs_setup(fd, abs_setup_ptr).unwrap();
+             fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
+         }
+         UI_GET_SYSNAME_WITHOUT_SIZE => {
+-- 
+2.54.0
+

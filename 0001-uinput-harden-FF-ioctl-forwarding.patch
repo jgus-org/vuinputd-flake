@@ -1,0 +1,110 @@
+From e247075f9b6da147dfbc789a57899eff40128654 Mon Sep 17 00:00:00 2001
+From: Josh Gustafson <j@gustafson.me>
+Date: Thu, 2 Jul 2026 17:13:05 -0600
+Subject: [PATCH 1/2] uinput: harden FF ioctl forwarding
+
+The FF_UPLOAD/FF_ERASE/FFBIT ioctl paths, previously unreachable, panicked
+the single-threaded CUSE session on any errno (EINVAL for a stale request_id
+is normal under FF races). Map those errnos to fuse_reply_err instead. The two
+BEGIN arms now copy the kernel in_buf into a local uinput_ff_upload/uinput_ff_erase,
+run the readwrite ioctl on the local, and reply from it, dropping the const->mut
+cast on the kernel buffer. Add _out_bufsz size asserts to match the other arms.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ vuinputd/src/cuse_device/vuinput_ioctl.rs | 55 +++++++++++++++++------
+ 1 file changed, 41 insertions(+), 14 deletions(-)
+
+diff --git a/vuinputd/src/cuse_device/vuinput_ioctl.rs b/vuinputd/src/cuse_device/vuinput_ioctl.rs
+index a8ca777..7b569cb 100644
+--- a/vuinputd/src/cuse_device/vuinput_ioctl.rs
++++ b/vuinputd/src/cuse_device/vuinput_ioctl.rs
+@@ -352,8 +352,11 @@ pub unsafe extern "C" fn vuinput_ioctl(
+         UI_SET_FFBIT => {
+             let value = _arg as c_uint;
+             debug!("fh {}: ioctl UI_SET_FFBIT {}", fh, value);
+-            ui_set_ffbit(fd, value.into()).unwrap();
+-            fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
++            if let Err(errno) = ui_set_ffbit(fd, value.into()) {
++                fuse_lowlevel::fuse_reply_err(_req, errno as c_int);
++            } else {
++                fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
++            }
+         }
+         UI_SET_PHYS => {
+             assert!(_in_bufsz != 0, "should have _in_bufsz");
+@@ -378,35 +381,59 @@ pub unsafe extern "C" fn vuinput_ioctl(
+         }
+         UI_BEGIN_FF_UPLOAD => {
+             assert!(_in_bufsz != 0, "should have _in_bufsz");
++            assert!(_out_bufsz == ::std::mem::size_of::<uinput_ff_upload>());
+             debug!("fh {}: ioctl UI_BEGIN_FF_UPLOAD", fh);
+-            let ff_upload_ptr = _in_buf as *mut uinput_ff_upload;
+-            debug!("request_id: {:x}", (*ff_upload_ptr).request_id);
+-            ui_begin_ff_upload(fd, ff_upload_ptr).unwrap();
+-            fuse_lowlevel::fuse_reply_ioctl(_req, 0, ff_upload_ptr as *mut c_void, _out_bufsz);
++            let mut ff_upload = *(_in_buf as *const uinput_ff_upload);
++            debug!("request_id: {:x}", ff_upload.request_id);
++            if let Err(errno) = ui_begin_ff_upload(fd, &mut ff_upload as *mut uinput_ff_upload) {
++                fuse_lowlevel::fuse_reply_err(_req, errno as c_int);
++            } else {
++                fuse_lowlevel::fuse_reply_ioctl(
++                    _req,
++                    0,
++                    &ff_upload as *const uinput_ff_upload as *const c_void,
++                    _out_bufsz,
++                );
++            }
+         }
+         UI_END_FF_UPLOAD => {
+             assert!(_in_bufsz != 0, "should have _in_bufsz");
+             debug!("fh {}: ioctl UI_END_FF_UPLOAD", fh);
+             let ff_upload_ptr = _in_buf as *const uinput_ff_upload;
+             debug!("request_id: {:x}", (*ff_upload_ptr).request_id);
+-            ui_end_ff_upload(fd, ff_upload_ptr).unwrap();
+-            fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
++            if let Err(errno) = ui_end_ff_upload(fd, ff_upload_ptr) {
++                fuse_lowlevel::fuse_reply_err(_req, errno as c_int);
++            } else {
++                fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
++            }
+         }
+         UI_BEGIN_FF_ERASE => {
+             assert!(_in_bufsz != 0, "should have _in_bufsz");
++            assert!(_out_bufsz == ::std::mem::size_of::<uinput_ff_erase>());
+             debug!("fh {}: ioctl UI_BEGIN_FF_ERASE", fh);
+-            let ff_erase_ptr = _in_buf as *mut uinput_ff_erase;
+-            debug!("request_id: {:x}", (*ff_erase_ptr).request_id);
+-            ui_begin_ff_erase(fd, ff_erase_ptr).unwrap();
+-            fuse_lowlevel::fuse_reply_ioctl(_req, 0, ff_erase_ptr as *mut c_void, _out_bufsz);
++            let mut ff_erase = *(_in_buf as *const uinput_ff_erase);
++            debug!("request_id: {:x}", ff_erase.request_id);
++            if let Err(errno) = ui_begin_ff_erase(fd, &mut ff_erase as *mut uinput_ff_erase) {
++                fuse_lowlevel::fuse_reply_err(_req, errno as c_int);
++            } else {
++                fuse_lowlevel::fuse_reply_ioctl(
++                    _req,
++                    0,
++                    &ff_erase as *const uinput_ff_erase as *const c_void,
++                    _out_bufsz,
++                );
++            }
+         }
+         UI_END_FF_ERASE => {
+             assert!(_in_bufsz != 0, "should have _in_bufsz");
+             debug!("fh {}: ioctl UI_END_FF_ERASE", fh);
+             let ff_erase_ptr = _in_buf as *const uinput_ff_erase;
+             debug!("request_id: {:x}", (*ff_erase_ptr).request_id);
+-            ui_end_ff_erase(fd, ff_erase_ptr).unwrap();
+-            fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
++            if let Err(errno) = ui_end_ff_erase(fd, ff_erase_ptr) {
++                fuse_lowlevel::fuse_reply_err(_req, errno as c_int);
++            } else {
++                fuse_lowlevel::fuse_reply_ioctl(_req, 0, std::ptr::null(), 0);
++            }
+         }
+         _ => {
+             debug!("fh {}: ioctl cmd {}", fh, _cmd);
+-- 
+2.54.0
+

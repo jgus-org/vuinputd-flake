@@ -1,0 +1,419 @@
+From 930e7fb8e439bd514df4902310fa01280f2874bc Mon Sep 17 00:00:00 2001
+From: Josh Gustafson <j@gustafson.me>
+Date: Thu, 2 Jul 2026 17:13:27 -0600
+Subject: [PATCH 2/2] cuse: implement read and poll, proxying the real uinput
+ fd
+
+With read and poll unset, libfuse replied ENOSYS, the kernel latched
+no_poll and returned DEFAULT_POLLMASK, and a uinput owner (inputtino)
+busy-spun and never saw EV_UINPUT FF-upload requests, so EVIOCSFF timed
+out after 30 s.
+
+The real /dev/uinput fd is now opened O_NONBLOCK. read() forwards whole
+input_event records non-blocking (EAGAIN on empty, EINVAL on a sub-event
+buffer, down-converting to the 16-byte compat layout for 32-bit readers).
+poll() probes the real fd without consuming, always reports POLLOUT, adds
+POLLIN when readable, and otherwise stores the pollhandle and arms a
+dedicated epoll reactor thread (EPOLLIN|EPOLLONESHOT). On readiness the
+reactor takes the handle under the per-fh lock, fuse_lowlevel_notify_poll,
+and destroys it. Release deregisters the fd and drops any pending handle
+under the same lock. The session stays single-threaded (-s).
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ vuinputd/src/cuse_device/mod.rs             | 15 ++--
+ vuinputd/src/cuse_device/reactor.rs         | 76 ++++++++++++++++++++
+ vuinputd/src/cuse_device/state.rs           |  6 ++
+ vuinputd/src/cuse_device/vuinput_open.rs    |  9 ++-
+ vuinputd/src/cuse_device/vuinput_poll.rs    | 49 +++++++++++++
+ vuinputd/src/cuse_device/vuinput_read.rs    | 80 +++++++++++++++++++++
+ vuinputd/src/cuse_device/vuinput_release.rs |  9 +++
+ vuinputd/src/main.rs                        |  3 +
+ 8 files changed, 237 insertions(+), 10 deletions(-)
+ create mode 100644 vuinputd/src/cuse_device/reactor.rs
+ create mode 100644 vuinputd/src/cuse_device/vuinput_poll.rs
+ create mode 100644 vuinputd/src/cuse_device/vuinput_read.rs
+
+diff --git a/vuinputd/src/cuse_device/mod.rs b/vuinputd/src/cuse_device/mod.rs
+index 5c5852e..cea2c90 100644
+--- a/vuinputd/src/cuse_device/mod.rs
++++ b/vuinputd/src/cuse_device/mod.rs
+@@ -2,9 +2,12 @@
+ //
+ // Author: Johannes Leupolz <dev@leupolz.eu>
+ 
++pub mod reactor;
+ pub mod state;
+ pub mod vuinput_ioctl;
+ pub mod vuinput_open;
++pub mod vuinput_poll;
++pub mod vuinput_read;
+ pub mod vuinput_release;
+ pub mod vuinput_write;
+ 
+@@ -17,23 +20,21 @@ use state::*;
+ 
+ pub const BUS_USB: u16 = 0x03;
+ 
+-// Instance of cuse_lowlevel_ops with all stubs assigned.
+-// Setting to None leads to e.g. "write error: Function not implemented".
+-// You can find the implementations of the uinput default (open, release ,read, write, poll,
+-// and ioctl) in uinput_fops of uinput.c.
+-// See: https://github.com/torvalds/linux/blob/master/drivers/input/misc/uinput.c,
++// cuse_lowlevel_ops for the virtual uinput device. Ops left None reply ENOSYS ("Function not implemented").
++// The uinput defaults these forward to are uinput_fops in uinput.c:
++// https://github.com/torvalds/linux/blob/master/drivers/input/misc/uinput.c
+ pub fn vuinput_make_cuse_ops() -> cuse_lowlevel::cuse_lowlevel_ops {
+     cuse_lowlevel::cuse_lowlevel_ops {
+         init: None,
+         init_done: None,
+         destroy: None,
+         open: Some(vuinput_open::vuinput_open),
+-        read: None,
++        read: Some(vuinput_read::vuinput_read),
+         write: Some(vuinput_write::vuinput_write),
+         flush: None,
+         release: Some(vuinput_release::vuinput_release),
+         fsync: None,
+         ioctl: Some(vuinput_ioctl::vuinput_ioctl),
+-        poll: None,
++        poll: Some(vuinput_poll::vuinput_poll),
+     }
+ }
+diff --git a/vuinputd/src/cuse_device/reactor.rs b/vuinputd/src/cuse_device/reactor.rs
+new file mode 100644
+index 0000000..8e82305
+--- /dev/null
++++ b/vuinputd/src/cuse_device/reactor.rs
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: MIT
++//
++// Author: Johannes Leupolz <dev@leupolz.eu>
++
++use std::os::fd::{BorrowedFd, RawFd};
++use std::sync::OnceLock;
++
++use ::cuse_lowlevel::*;
++use log::error;
++use nix::errno::Errno;
++use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
++
++use crate::cuse_device::state::{get_vuinput_state, PollHandle, VuFileHandle};
++
++static REACTOR: OnceLock<Epoll> = OnceLock::new();
++
++fn reactor() -> &'static Epoll {
++    REACTOR.get().expect("reactor not initialized")
++}
++
++pub fn initialize_reactor() {
++    let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)
++        .expect("failed to create the epoll instance for the force-feedback reactor");
++    REACTOR
++        .set(epoll)
++        .expect("force-feedback reactor already initialized");
++}
++
++// Adds the real uinput fd inert (no EPOLLIN); a later poll arms it.
++pub fn register(fd: RawFd, fh: u64) {
++    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
++    if let Err(e) = reactor().add(borrowed, EpollEvent::new(EpollFlags::EPOLLONESHOT, fh)) {
++        error!("fh {}: failed to register real uinput fd with reactor: {}", fh, e);
++    }
++}
++
++pub fn arm(fd: RawFd, fh: u64) {
++    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
++    let mut event = EpollEvent::new(EpollFlags::EPOLLIN | EpollFlags::EPOLLONESHOT, fh);
++    if let Err(e) = reactor().modify(borrowed, &mut event) {
++        error!("fh {}: failed to arm reactor for real uinput fd: {}", fh, e);
++    }
++}
++
++pub fn deregister(fd: RawFd) {
++    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
++    let _ = reactor().delete(borrowed);
++}
++
++pub fn reactor_loop() {
++    let epoll = reactor();
++    let mut events = [EpollEvent::empty(); 64];
++    loop {
++        let ready = match epoll.wait(&mut events, EpollTimeout::NONE) {
++            Ok(n) => n,
++            Err(Errno::EINTR) => continue,
++            Err(e) => {
++                error!("reactor epoll_wait failed: {}", e);
++                continue;
++            }
++        };
++        for event in &events[..ready] {
++            let fh = event.data();
++            let Ok(state_mutex) = get_vuinput_state(&VuFileHandle::Fh(fh)) else {
++                continue;
++            };
++            let mut state = state_mutex.lock().unwrap();
++            if let Some(PollHandle(ph)) = state.poll_handle.take() {
++                unsafe {
++                    fuse_lowlevel::fuse_lowlevel_notify_poll(ph);
++                    fuse_lowlevel::fuse_pollhandle_destroy(ph);
++                }
++            }
++        }
++    }
++}
+diff --git a/vuinputd/src/cuse_device/state.rs b/vuinputd/src/cuse_device/state.rs
+index d296a9d..4f34ec4 100644
+--- a/vuinputd/src/cuse_device/state.rs
++++ b/vuinputd/src/cuse_device/state.rs
+@@ -18,11 +18,17 @@ pub struct VuInputDevice {
+     pub devnode: String,
+ }
+ 
++// Wraps the raw libfuse pollhandle. Sound to send across threads because it is only dereferenced under the per-fh Mutex.
++#[derive(Debug)]
++pub struct PollHandle(pub *mut fuse_lowlevel::fuse_pollhandle);
++unsafe impl Send for PollHandle {}
++
+ #[derive(Debug)]
+ pub struct VuInputState {
+     pub file: File,
+     pub requesting_process: RequestingProcess,
+     pub input_device: Option<VuInputDevice>,
++    pub poll_handle: Option<PollHandle>,
+ }
+ 
+ #[derive(Debug, Eq, Hash, PartialEq, Clone)]
+diff --git a/vuinputd/src/cuse_device/vuinput_open.rs b/vuinputd/src/cuse_device/vuinput_open.rs
+index 6603000..ba2ce64 100644
+--- a/vuinputd/src/cuse_device/vuinput_open.rs
++++ b/vuinputd/src/cuse_device/vuinput_open.rs
+@@ -4,9 +4,10 @@
+ 
+ use ::cuse_lowlevel::*;
+ use libc::ENOENT;
+-use libc::O_CLOEXEC;
++use libc::{O_CLOEXEC, O_NONBLOCK};
+ use log::{debug, error};
+ use std::fs::OpenOptions;
++use std::os::fd::AsRawFd;
+ use std::os::unix::fs::OpenOptionsExt;
+ use std::path::Path;
+ use std::sync::atomic::{AtomicU64, Ordering};
+@@ -43,20 +44,22 @@ pub unsafe extern "C" fn vuinput_open(
+     let open_vuinput_result = OpenOptions::new()
+         .read(true)
+         .write(true)
+-        //.custom_flags(O_NONBLOCK)
+-        .custom_flags(O_CLOEXEC)
++        .custom_flags(O_CLOEXEC | O_NONBLOCK)
+         .open(Path::new("/dev/uinput"));
+     match open_vuinput_result {
+         Ok(v) => {
++            let real_fd = v.as_raw_fd();
+             insert_vuinput_state(
+                 &VuFileHandle::from_fuse_file_info(_fi.as_ref().unwrap()),
+                 VuInputState {
+                     file: v,
+                     requesting_process,
+                     input_device: None,
++                    poll_handle: None,
+                 },
+             )
+             .unwrap();
++            reactor::register(real_fd, fh);
+             fuse_lowlevel::fuse_reply_open(_req, _fi);
+         }
+         Err(e) => {
+diff --git a/vuinputd/src/cuse_device/vuinput_poll.rs b/vuinputd/src/cuse_device/vuinput_poll.rs
+new file mode 100644
+index 0000000..122f14a
+--- /dev/null
++++ b/vuinputd/src/cuse_device/vuinput_poll.rs
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: MIT
++//
++// Author: Johannes Leupolz <dev@leupolz.eu>
++
++use crate::cuse_device::*;
++use ::cuse_lowlevel::*;
++use libc::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM};
++use std::os::fd::AsRawFd;
++
++pub unsafe extern "C" fn vuinput_poll(
++    _req: fuse_lowlevel::fuse_req_t,
++    _fi: *mut fuse_lowlevel::fuse_file_info,
++    _ph: *mut fuse_lowlevel::fuse_pollhandle,
++) {
++    let fh = (*_fi).fh;
++    let vuinput_state_mutex =
++        get_vuinput_state(&VuFileHandle::from_fuse_file_info(_fi.as_ref().unwrap())).unwrap();
++    let mut vuinput_state = vuinput_state_mutex.lock().unwrap();
++
++    // Drop a handle left by a prior poll that the reactor never consumed.
++    if let Some(PollHandle(old)) = vuinput_state.poll_handle.take() {
++        fuse_lowlevel::fuse_pollhandle_destroy(old);
++    }
++
++    // uinput is always writable; readable is probed without consuming.
++    let fd = vuinput_state.file.as_raw_fd();
++    let mut revents = (POLLOUT | POLLWRNORM) as u32;
++    let mut pfd = libc::pollfd {
++        fd,
++        events: POLLIN,
++        revents: 0,
++    };
++    if libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0 {
++        revents |= (POLLIN | POLLRDNORM) as u32;
++    }
++
++    if (revents & POLLIN as u32) != 0 {
++        // Already readable: the client reads at once, so no notification is scheduled.
++        if !_ph.is_null() {
++            fuse_lowlevel::fuse_pollhandle_destroy(_ph);
++        }
++    } else if !_ph.is_null() {
++        vuinput_state.poll_handle = Some(PollHandle(_ph));
++        // Re-armed only when not readable, so a readable fd never re-fires and spins.
++        reactor::arm(fd, fh);
++    }
++
++    fuse_lowlevel::fuse_reply_poll(_req, revents);
++}
+diff --git a/vuinputd/src/cuse_device/vuinput_read.rs b/vuinputd/src/cuse_device/vuinput_read.rs
+new file mode 100644
+index 0000000..2a0550f
+--- /dev/null
++++ b/vuinputd/src/cuse_device/vuinput_read.rs
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: MIT
++//
++// Author: Johannes Leupolz <dev@leupolz.eu>
++
++use crate::cuse_device::*;
++use crate::cuse_device::vuinput_write::input_event_compat;
++use ::cuse_lowlevel::*;
++use libc::{input_event, off_t, size_t, EINVAL, EIO};
++use log::trace;
++use std::io::Read;
++use std::os::raw::c_char;
++
++// Cap of native input_event records per read, mirroring the kernel's own bound.
++const MAX_EVENTS: usize = 64;
++
++pub unsafe extern "C" fn vuinput_read(
++    _req: fuse_lowlevel::fuse_req_t,
++    _size: size_t,
++    _off: off_t,
++    _fi: *mut fuse_lowlevel::fuse_file_info,
++) {
++    let fh = &(*_fi).fh;
++    let vuinput_state_mutex =
++        get_vuinput_state(&VuFileHandle::from_fuse_file_info(_fi.as_ref().unwrap())).unwrap();
++    let mut vuinput_state = vuinput_state_mutex.lock().unwrap();
++
++    let is_compat = vuinput_state.requesting_process.is_compat;
++    let native_size = std::mem::size_of::<input_event>();
++    let client_size = if is_compat {
++        std::mem::size_of::<input_event_compat>()
++    } else {
++        native_size
++    };
++
++    if _size != 0 && _size < client_size {
++        fuse_lowlevel::fuse_reply_err(_req, EINVAL);
++        return;
++    }
++
++    let event_count = (_size / client_size).min(MAX_EVENTS);
++    let mut buf = vec![0u8; event_count * native_size];
++
++    match vuinput_state.file.read(&mut buf) {
++        Ok(read_bytes) => {
++            if is_compat {
++                let count = read_bytes / native_size;
++                let mut out = vec![0u8; count * client_size];
++                for i in 0..count {
++                    let native = std::ptr::read_unaligned(
++                        buf.as_ptr().add(i * native_size) as *const input_event,
++                    );
++                    let compat = map_to_32_bit(&native);
++                    let compat_bytes = std::slice::from_raw_parts(
++                        &compat as *const input_event_compat as *const u8,
++                        client_size,
++                    );
++                    out[i * client_size..(i + 1) * client_size].copy_from_slice(compat_bytes);
++                }
++                trace!("fh {}: read {} events (compat)", fh, count);
++                fuse_lowlevel::fuse_reply_buf(_req, out.as_ptr() as *const c_char, out.len());
++            } else {
++                trace!("fh {}: read {} bytes", fh, read_bytes);
++                fuse_lowlevel::fuse_reply_buf(_req, buf.as_ptr() as *const c_char, read_bytes);
++            }
++        }
++        Err(e) => {
++            fuse_lowlevel::fuse_reply_err(_req, e.raw_os_error().unwrap_or(EIO));
++        }
++    }
++}
++
++pub fn map_to_32_bit(native: &input_event) -> input_event_compat {
++    input_event_compat {
++        input_event_sec: native.time.tv_sec as u32,
++        input_event_usec: native.time.tv_usec as u32,
++        type_: native.type_,
++        code: native.code,
++        value: native.value,
++    }
++}
+diff --git a/vuinputd/src/cuse_device/vuinput_release.rs b/vuinputd/src/cuse_device/vuinput_release.rs
+index 5994e2f..b65a605 100644
+--- a/vuinputd/src/cuse_device/vuinput_release.rs
++++ b/vuinputd/src/cuse_device/vuinput_release.rs
+@@ -8,6 +8,7 @@ use crate::process_tools::SELF_NAMESPACES;
+ use crate::{cuse_device::*, jobs};
+ use ::cuse_lowlevel::*;
+ use log::debug;
++use std::os::fd::AsRawFd;
+ use std::sync::Arc;
+ 
+ pub unsafe extern "C" fn vuinput_release(
+@@ -19,6 +20,14 @@ pub unsafe extern "C" fn vuinput_release(
+         remove_vuinput_state(&VuFileHandle::from_fuse_file_info(_fi.as_ref().unwrap())).unwrap();
+ 
+     let mut vuinput_state = vuinput_state_mutex.lock().unwrap();
++
++    // Stop reactor events for the real fd before it closes, then drop any pending poll handle under the lock the reactor also takes.
++    let real_fd = vuinput_state.file.as_raw_fd();
++    reactor::deregister(real_fd);
++    if let Some(PollHandle(ph)) = vuinput_state.poll_handle.take() {
++        fuse_lowlevel::fuse_pollhandle_destroy(ph);
++    }
++
+     let input_device = vuinput_state.input_device.take();
+ 
+     // Remove device in container, if the request was really from another namespace
+diff --git a/vuinputd/src/main.rs b/vuinputd/src/main.rs
+index 822c501..64ae1ca 100644
+--- a/vuinputd/src/main.rs
++++ b/vuinputd/src/main.rs
+@@ -182,6 +182,7 @@ fn main() -> std::io::Result<()> {
+     vt_tools::check_vt_status();
+ 
+     initialize_vuinput_state();
++    cuse_device::reactor::initialize_reactor();
+     VUINPUT_COUNTER.set(AtomicU64::new(3)).expect(
+         "failed to initialize the counter that provides the values of the CUSE file handles",
+     ); // 3, because 1 and 2 are usually STDOUT and STDERR
+@@ -201,6 +202,8 @@ fn main() -> std::io::Result<()> {
+ 
+     info!("Starting vuinputd");
+ 
++    std::thread::spawn(cuse_device::reactor::reactor_loop);
++
+     let cuse_ops = vuinput_make_cuse_ops();
+ 
+     let vuinput_devicename = match &args.devname {
+-- 
+2.54.0
+
