@@ -84,7 +84,7 @@
             postPatch = ''
               cp ${./Cargo.lock} Cargo.lock
 
-              # Avoid the atty advisory chain (GHSA-g98v-hv3f-hcfr) while retaining the CargoCallbacks API used by build.rs. Version 0.68 is the last release before 0.69 deprecated that API. Keep this override in sync with regen-cargo-lock.sh.
+              # Avoid the atty advisory chain (GHSA-g98v-hv3f-hcfr) while retaining the CargoCallbacks API used by build.rs. Keep this override in sync with regen-cargo-lock.sh.
               substituteInPlace cuse-lowlevel/Cargo.toml \
                 --replace-fail 'bindgen = "0.60"' 'bindgen = "0.68"'
 
