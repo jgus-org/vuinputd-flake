@@ -44,12 +44,12 @@
           };
           update-version = flake-lib.lib.mkUpdateVersion {
             inherit pkgs source;
-            artifactHook = ./regen-cargo-lock.sh; # regen-cargo-lock.sh regenerates the vendored Cargo.lock on version bumps
+            artifactHook = ./regen-cargo-lock.sh;
           };
           vuinputd = pkgs.rustPlatform.buildRustPackage {
             inherit (pin) version;
             buildInputs = [
-              pkgs.fuse3 # cuse-lowlevel probes for fuse3 with pkg-config. CUSE support comes from fuse3.
+              pkgs.fuse3
               pkgs.udev # libudev crate (enumerate-udev)
             ];
             # The workspace also holds example and test crates whose tests need root and bwrap. Build and install only the daemon.
@@ -74,7 +74,7 @@
               pkgs.pkg-config
               pkgs.rustPlatform.bindgenHook # libclang for cuse-lowlevel's bindgen build.rs
             ];
-            # Local patches, not upstreamed yet. 0001 adds errno replies to force-feedback ioctls. 0002 proxies CUSE read and poll so the force-feedback handshake reaches device owners. 0003 forwards UI_ABS_SETUP so virtual-pad axes carry their absinfo ranges. Without 0003 every axis lands as min=max=0, and analog triggers read as a fixed half-press.
+            # Local patches, not upstreamed yet. Without 0003 every axis lands as min=max=0, and analog triggers read as a fixed half-press.
             patches = [
               ./0001-uinput-harden-FF-ioctl-forwarding.patch
               ./0002-cuse-implement-read-and-poll-proxying-the-real-uinpu.patch
@@ -84,7 +84,7 @@
             postPatch = ''
               cp ${./Cargo.lock} Cargo.lock
 
-              # Drop the atty advisory chain (GHSA-g98v-hv3f-hcfr, unmaintained, no fix available). Upstream's bindgen 0.60 pulls clap 3 and env_logger 0.9, which pull atty. Bindgen 0.63 split the CLI out, so the library no longer pulls atty. Version 0.68 is the last release before 0.69 deprecated the bindgen::CargoCallbacks unit form that build.rs uses. The same bump must appear in regen-cargo-lock.sh, which feeds the vendored Cargo.lock.
+              # Keep the bindgen replacement in sync with regen-cargo-lock.sh; the build and vendored lockfile must use the same override.
               substituteInPlace cuse-lowlevel/Cargo.toml \
                 --replace-fail 'bindgen = "0.60"' 'bindgen = "0.68"'
 
