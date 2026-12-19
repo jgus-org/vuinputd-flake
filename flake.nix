@@ -49,7 +49,7 @@
           vuinputd = pkgs.rustPlatform.buildRustPackage {
             inherit (pin) version;
             buildInputs = [
-              pkgs.fuse3
+              pkgs.fuse3 # cuse-lowlevel probes for fuse3 with pkg-config.
               pkgs.udev # libudev crate (enumerate-udev)
             ];
             # The workspace also holds example and test crates whose tests need root and bwrap. Build and install only the daemon.
@@ -84,7 +84,7 @@
             postPatch = ''
               cp ${./Cargo.lock} Cargo.lock
 
-              # Keep the bindgen replacement in sync with regen-cargo-lock.sh; the build and vendored lockfile must use the same override.
+              # Avoid the atty advisory chain (GHSA-g98v-hv3f-hcfr) while retaining the CargoCallbacks API used by build.rs. Version 0.68 is the last release before 0.69 deprecated that API. Keep this override in sync with regen-cargo-lock.sh.
               substituteInPlace cuse-lowlevel/Cargo.toml \
                 --replace-fail 'bindgen = "0.60"' 'bindgen = "0.68"'
 
